@@ -1,0 +1,25 @@
+# First document: shared defaults from ecom-commons. Service settings go into the document below.
+spring:
+  config:
+    import: classpath:ecom-commons.yaml
+---
+spring:
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      database: ${REDIS_DATABASE:0}
+  kafka:
+    consumer:
+      # A record that is not a valid envelope must not block the consumer: the delegate deserializer
+      # is wrapped, so the container error handler logs the record and moves on.
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: com.xinxi.ecom.commons.kafka.EventEnvelopeDeserializer
+ecom:
+  cart:
+    # Consumer idempotency markers (ecom:processed:<group>:<eventId>) expire after this time.
+    processed-event-ttl: 7d
+logging:
+  level:
+    com.xinxi.ecom.cart: DEBUG

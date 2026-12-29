@@ -1,0 +1,58 @@
+# First document: shared defaults from ecom-commons. Service settings go into the document below.
+spring:
+  config:
+    import: classpath:ecom-commons.yaml
+---
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/order}
+    username: ${DB_USERNAME:order}
+    password: ${DB_PASSWORD:order}
+    hikari:
+      # PostgreSQL A hosts six services with max_connections=50 (ecom-contracts/conventions.md).
+      maximum-pool-size: 5
+  jpa:
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  kafka:
+    consumer:
+      # A record that is not a valid envelope must not block the consumer: the delegate deserializer
+      # is wrapped, so the container error handler logs the record and moves on.
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: com.xinxi.ecom.commons.kafka.EventEnvelopeDeserializer
+ecom:
+  order:
+    # Unpaid orders are cancelled 30 minutes after creation (ecom-contracts/domain.md).
+    ttl: 30m
+    expiry-interval-ms: 30000
+  clients:
+    product-service:
+      url: ${PRODUCT_SERVICE_URL:http://product-service.ecom-app.svc.cluster.local:8080}
+    pricing-service:
+      url: ${PRICING_SERVICE_URL:http://pricing-service.ecom-app.svc.cluster.local:8080}
+    inventory-service:
+      url: ${INVENTORY_SERVICE_URL:http://inventory-service.ecom-app.svc.cluster.local:8080}
+    user-service:
+      url: ${USER_SERVICE_URL:http://user-service.ecom-app.svc.cluster.local:8080}
+    promotion-service:
+      url: ${PROMOTION_SERVICE_URL:http://promotion-service.ecom-app.svc.cluster.local:8080}
+# The @CircuitBreaker annotations of the downstream gateway use the resilience4j registry, whose
+# defaults are set here to the same values as the ecom-commons ResilienceAutoConfiguration.
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        failure-rate-threshold: 50
+        slow-call-rate-threshold: 50
+        slow-call-duration-threshold: 3s
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 3
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+logging:
+  level:
+    com.xinxi.ecom.order: DEBUG
