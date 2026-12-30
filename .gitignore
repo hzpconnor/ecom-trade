@@ -1,5 +1,4 @@
 target/
-*.log
-.idea/
-*.iml
-.vscode/
+*.tar
+node_modules/
+dist/
