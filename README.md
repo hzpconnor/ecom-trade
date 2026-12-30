@@ -11,7 +11,8 @@ Trade team services of the e-commerce platform, implemented against `ecom-contra
 | `payment-service` | postgres-c / `payment` | simulated cashier, refunds from `order.refund-requested`, expiry timer |
 
 The parent POM is `com.xinxi.ecom:ecom-parent:1.0.0` from `ecom-platform`; shared code comes from
-`ecom-commons` and `ecom-commons-test`.
+`ecom-commons` and `ecom-commons-test`. Both are resolved from the local Maven repository, so
+`ecom-platform` must be installed once (`mvn -B install`) before the first build.
 
 ## Build and test
 
@@ -42,7 +43,7 @@ Every service listens on 8080 and is reachable at
 
     src/main/java/com/xinxi/ecom/<service>/
         <Service>Application.java
-        client/      Feign clients, downstream DTOs and the circuit breaker gateway
+        client/      Feign clients, downstream DTOs and the circuit breaker gateway (order-service, payment-service)
         config/      infrastructure beans (Kafka error handler, cart ProcessedEventStore)
         event/       @KafkaListener consumers
         <domain>/    JPA entities and repositories
@@ -50,6 +51,9 @@ Every service listens on 8080 and is reachable at
         web/         controllers and API DTOs
     src/main/resources/application.yaml      shared defaults + service document
     src/main/resources/db/migration/V1__init.sql
+
+cart-service has no `client/`, no `service/` and no migration: its `cart/` package holds the DTOs and
+the Redis access.
 
 ## Notes
 
