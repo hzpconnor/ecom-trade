@@ -16,9 +16,12 @@ import com.xinxi.ecom.commons.event.Topics;
 import com.xinxi.ecom.commons.json.EventJson;
 import com.xinxi.ecom.commons.test.AbstractInfraIT;
 import com.xinxi.ecom.commons.test.JwtTestSupport;
+import com.xinxi.ecom.commons.web.ApiException;
+import com.xinxi.ecom.commons.web.DownstreamException;
 import com.xinxi.ecom.order.client.AddressDto;
 import com.xinxi.ecom.order.client.CalculatedLineDto;
 import com.xinxi.ecom.order.client.CalculationResultDto;
+import com.xinxi.ecom.order.client.OrderGateway;
 import com.xinxi.ecom.order.client.PriceDto;
 import com.xinxi.ecom.order.client.SkuSummaryDto;
 import com.xinxi.ecom.order.client.StockDto;
@@ -33,6 +36,9 @@ import com.xinxi.ecom.order.service.OrderService;
 import com.xinxi.ecom.order.support.StubServer;
 import com.xinxi.ecom.order.web.CreateOrderRequest;
 import com.xinxi.ecom.order.web.OrderDetailDto;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -49,6 +55,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -101,6 +108,9 @@ class OrderServiceIT extends AbstractInfraIT {
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
+    private CircuitBreakerRegistry circuitBreakerRegistry;
+
+    @Autowired
     private KafkaTemplate<String, String> kafkaTemplate;
 
     @DynamicPropertySource
@@ -119,6 +129,7 @@ class OrderServiceIT extends AbstractInfraIT {
 
     @BeforeEach
     void stubDownstream() {
+        circuitBreakerRegistry.getAllCircuitBreakers().forEach(CircuitBreaker::reset);
         DOWNSTREAM.reset();
         DOWNSTREAM.on("POST", SUMMARIES, 200, summariesJson("ACTIVE", "Phone X1"));
         DOWNSTREAM.on("POST", PRICES, 200, pricesJson());
@@ -388,6 +399,111 @@ class OrderServiceIT extends AbstractInfraIT {
         DOWNSTREAM.on("POST", SUMMARIES, 200, summariesJson("ACTIVE", "Phone X1"));
         DOWNSTREAM.drop("POST", PRICES);
         expectCreateProblem("DOWNSTREAM_UNAVAILABLE", 503);
+    }
+
+    // ---- circuit breakers ----
+
+    @Test
+    void businessAnswersDoNotOpenTheCircuit() throws Exception {
+        DOWNSTREAM.reset();
+        DOWNSTREAM.on("POST", SUMMARIES, 200, summariesJson("ACTIVE", "Phone X1"));
+        DOWNSTREAM.on("POST", PRICES, 200, pricesJson());
+        DOWNSTREAM.on("POST", STOCKS, 200, stocksJson(50));
+        DOWNSTREAM.onProblem("GET", ADDRESS, 404, "ADDRESS_NOT_FOUND", "no such address");
+
+        // Eight rejections in a row: five of them are enough to open a circuit with the configured
+        // thresholds, so every answer has to stay the business answer of the downstream service.
+        for (int i = 0; i < 8; i++) {
+            expectCreateProblem("ADDRESS_NOT_FOUND", 404);
+        }
+        assertThat(DOWNSTREAM.requestCount("GET", ADDRESS)).isEqualTo(8);
+        CircuitBreaker addressBreaker = circuitBreakerRegistry.circuitBreaker("user-service");
+        assertThat(addressBreaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+        assertThat(addressBreaker.getMetrics().getNumberOfFailedCalls()).isZero();
+
+        // A coupon that promotion-service refuses is a business answer as well.
+        DOWNSTREAM.reset();
+        DOWNSTREAM.on("POST", SUMMARIES, 200, summariesJson("ACTIVE", "Phone X1"));
+        DOWNSTREAM.on("POST", PRICES, 200, pricesJson());
+        DOWNSTREAM.on("POST", STOCKS, 200, stocksJson(50));
+        DOWNSTREAM.on("GET", ADDRESS, 200, addressJson());
+        DOWNSTREAM.onProblem("POST", CALCULATE, 409, "COUPON_NOT_APPLICABLE", "unknown coupon");
+        for (int i = 0; i < 8; i++) {
+            mockMvc.perform(post("/api/v1/orders").with(JwtTestSupport.customer(CUSTOMER_ID))
+                            .header("Idempotency-Key", UUID.randomUUID())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(createBody(2, "NOPE")))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("COUPON_NOT_APPLICABLE"));
+        }
+        assertThat(DOWNSTREAM.requestCount("POST", CALCULATE)).isEqualTo(8);
+        assertThat(circuitBreakerRegistry.circuitBreaker(OrderGateway.CALCULATE_BREAKER).getState())
+                .isEqualTo(CircuitBreaker.State.CLOSED);
+
+        // Orders are still created.
+        DOWNSTREAM.reset();
+        DOWNSTREAM.on("POST", SUMMARIES, 200, summariesJson("ACTIVE", "Phone X1"));
+        DOWNSTREAM.on("POST", PRICES, 200, pricesJson());
+        DOWNSTREAM.on("POST", STOCKS, 200, stocksJson(50));
+        DOWNSTREAM.on("GET", ADDRESS, 200, addressJson());
+        DOWNSTREAM.on("POST", CALCULATE, 200, calculationJson(2, 0, 0));
+        createViaHttp(UUID.randomUUID().toString(), createBody(2, null));
+    }
+
+    @Test
+    void oneFailingPromotionEndpointDoesNotOpenTheOthers() throws Exception {
+        DOWNSTREAM.reset();
+        DOWNSTREAM.on("POST", SUMMARIES, 200, summariesJson("ACTIVE", "Phone X1"));
+        DOWNSTREAM.on("POST", PRICES, 200, pricesJson());
+        DOWNSTREAM.on("POST", STOCKS, 200, stocksJson(50));
+        DOWNSTREAM.on("GET", ADDRESS, 200, addressJson());
+        DOWNSTREAM.on("POST", CALCULATE, 200, calculationJson(2, 0, 0));
+        DOWNSTREAM.onProblem("POST", RESERVE, 500, "INTERNAL_ERROR", "boom");
+        DOWNSTREAM.on("POST", RELEASE, 204, null);
+
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(post("/api/v1/orders").with(JwtTestSupport.customer(CUSTOMER_ID))
+                            .header("Idempotency-Key", UUID.randomUUID())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(createBody(2, "WELCOME50")))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.code").value("DOWNSTREAM_UNAVAILABLE"));
+        }
+
+        // Five failures open the breaker of the reservation ...
+        assertThat(DOWNSTREAM.requestCount("POST", RESERVE)).isEqualTo(5);
+        assertThat(circuitBreakerRegistry.circuitBreaker(OrderGateway.RESERVE_BREAKER).getState())
+                .isEqualTo(CircuitBreaker.State.OPEN);
+        // ... and the other endpoints of promotion-service keep a breaker of their own.
+        assertThat(circuitBreakerRegistry.circuitBreaker(OrderGateway.CALCULATE_BREAKER).getState())
+                .isEqualTo(CircuitBreaker.State.CLOSED);
+        assertThat(circuitBreakerRegistry.circuitBreaker(OrderGateway.RELEASE_BREAKER).getState())
+                .isEqualTo(CircuitBreaker.State.CLOSED);
+
+        // An order without a coupon only calculates and is still created.
+        createViaHttp(UUID.randomUUID().toString(), createBody(2, null));
+        assertThat(DOWNSTREAM.requestCount("POST", CALCULATE)).isEqualTo(6);
+    }
+
+    @Test
+    void theCircuitBreakerConfigurationIgnoresBusinessAnswersAndKeepsTheThresholds() {
+        CircuitBreakerConfig config = circuitBreakerRegistry.circuitBreaker("product-service")
+                .getCircuitBreakerConfig();
+
+        assertThat(config.getIgnoreExceptionPredicate().test(new DownstreamException(HttpStatus.NOT_FOUND,
+                "ADDRESS_NOT_FOUND", "Not found", "no such address", "user-service"))).isTrue();
+        assertThat(config.getIgnoreExceptionPredicate()
+                .test(ApiException.conflict("COUPON_NOT_APPLICABLE", "coupon cannot be applied"))).isTrue();
+        assertThat(config.getIgnoreExceptionPredicate().test(new DownstreamException(HttpStatus.INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR", "Boom", "boom", "promotion-service"))).isFalse();
+        assertThat(config.getIgnoreExceptionPredicate().test(new IllegalStateException("boom"))).isFalse();
+
+        assertThat(config.getFailureRateThreshold()).isEqualTo(50.0f);
+        assertThat(config.getSlowCallRateThreshold()).isEqualTo(50.0f);
+        assertThat(config.getSlowCallDurationThreshold()).isEqualTo(Duration.ofSeconds(3));
+        assertThat(config.getSlidingWindowSize()).isEqualTo(10);
+        assertThat(config.getMinimumNumberOfCalls()).isEqualTo(5);
+        assertThat(config.getPermittedNumberOfCallsInHalfOpenState()).isEqualTo(3);
     }
 
     // ---- event driven lifecycle ----

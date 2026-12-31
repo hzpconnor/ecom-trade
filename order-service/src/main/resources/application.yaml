@@ -41,7 +41,9 @@ ecom:
     promotion-service:
       url: ${PROMOTION_SERVICE_URL:http://promotion-service.ecom-app.svc.cluster.local:8080}
 # The @CircuitBreaker annotations of the downstream gateway use the resilience4j registry, whose
-# defaults are set here to the same values as the ecom-commons ResilienceAutoConfiguration.
+# defaults are set here to the same values as the ecom-commons ResilienceAutoConfiguration. A business
+# answer (4xx) of a downstream service does not count as a failure: ResilienceConfig adds that ignore
+# predicate to this configuration.
 resilience4j:
   circuitbreaker:
     configs:

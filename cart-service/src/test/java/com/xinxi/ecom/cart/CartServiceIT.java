@@ -2,6 +2,11 @@ package com.xinxi.ecom.cart;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -32,9 +37,11 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.data.redis.RedisSystemException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 /**
@@ -57,7 +64,7 @@ class CartServiceIT extends AbstractInfraIT {
     @Autowired
     private KafkaTemplate<String, String> kafkaTemplate;
 
-    @Autowired
+    @MockitoSpyBean
     private CartService cartService;
 
     @BeforeEach
@@ -230,6 +237,35 @@ class CartServiceIT extends AbstractInfraIT {
                         .extracting(CartItemDto::skuId)
                         .containsExactly(kept));
         assertThat(redisTemplate.hasKey(processedKey(eventId))).isTrue();
+    }
+
+    @Test
+    void aFailedCleanupIsRetriedAndTheMarkerIsWrittenAfterwards() throws Exception {
+        UUID ordered = UUID.randomUUID();
+        UUID kept = UUID.randomUUID();
+        cartService.addItem(USER_ID, ordered, 2);
+        cartService.addItem(USER_ID, kept, 1);
+        UUID orderId = UUID.randomUUID();
+        UUID eventId = UUID.randomUUID();
+        String envelope = EventJson.toJson(new EventEnvelope<>(eventId, EventTypes.ORDER_CREATED, Instant.now(),
+                orderId, 1, null, orderCreated(orderId, ordered, 2)));
+
+        // The first attempt of the consumer fails in the middle of the cleanup. No marker may exist at
+        // that moment: the redelivery has to be processed again instead of being taken for a duplicate.
+        doAnswer(invocation -> {
+            assertThat(redisTemplate.hasKey(processedKey(eventId))).isFalse();
+            throw new RedisSystemException("redis is down",
+                    new IllegalStateException("connection reset"));
+        }).doCallRealMethod().when(cartService).removeOrderedItems(eq(USER_ID), any());
+
+        kafkaTemplate.send(Topics.ORDER, orderId.toString(), envelope).get();
+
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                assertThat(cartService.getCart(USER_ID).items())
+                        .extracting(CartItemDto::skuId)
+                        .containsExactly(kept));
+        assertThat(redisTemplate.hasKey(processedKey(eventId))).isTrue();
+        verify(cartService, atLeast(2)).removeOrderedItems(eq(USER_ID), any());
     }
 
     @Test

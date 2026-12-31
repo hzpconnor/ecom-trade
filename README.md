@@ -61,7 +61,11 @@ the Redis access.
   breakers in the resilience4j registry, so `application.yaml` repeats the thresholds of the
   `ecom-commons` `ResilienceAutoConfiguration` under `resilience4j.circuitbreaker.configs.default`.
   Without a fallback a downstream failure would surface as 500; the fallbacks of the gateways map
-  every non-problem failure to 503 `DOWNSTREAM_UNAVAILABLE`.
+  every non-problem failure to 503 `DOWNSTREAM_UNAVAILABLE`. `ResilienceConfig` (order-service,
+  payment-service) adds an ignore predicate to that configuration: a business answer (4xx) of a
+  downstream service is not a failure and never opens a circuit. One breaker covers one endpoint; the
+  three promotion-service calls of `OrderGateway` use `promotion-service-calculate`,
+  `promotion-service-reserve` and `promotion-service-release`.
 - `FeignCorrelationConfig` (order-service, payment-service) forwards the caller `X-Request-Id` to
   the downstream services. It also declares the JWT interceptor of ecom-commons, because the shared
   auto configuration backs off as soon as any `RequestInterceptor` bean exists.
@@ -72,4 +76,7 @@ the Redis access.
   `KafkaErrorHandlerConfig` and skipped, instead of blocking the consumer group forever. Every
   module has an integration test for it.
 - The cart stores `{"quantity":n,"addedAt":"..."}` per SKU field in the Redis hash
-  `ecom:cart:{userId}` and keeps the consumer idempotency markers in Redis for seven days.
+  `ecom:cart:{userId}` and keeps the consumer idempotency markers in Redis for seven days
+  (`CartProcessedEventStore`). The `order.created` listener applies the cleanup first and writes the
+  marker afterwards: there is no transaction that could hold both, so a cleanup that fails must leave
+  no marker behind and the redelivery of the event has to be processed again.

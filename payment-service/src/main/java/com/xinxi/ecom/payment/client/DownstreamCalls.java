@@ -35,4 +35,19 @@ public final class DownstreamCalls {
         log.warn("Call to {} failed: {}", downstream, cause.toString());
         return ApiException.serviceUnavailable(downstream + " is unavailable");
     }
+
+    /**
+     * A business answer of order-service (4xx problem+json, for example an unknown order) describes
+     * the state of the request and not the health of the service: it must never open the circuit. A
+     * 5xx answer, a timeout and a connection failure still count as a failure.
+     */
+    public static boolean isBusinessFailure(Throwable throwable) {
+        if (throwable instanceof ApiException apiException) {
+            return apiException.status().is4xxClientError();
+        }
+        if (throwable instanceof DownstreamException downstreamException) {
+            return downstreamException.status().is4xxClientError();
+        }
+        return false;
+    }
 }

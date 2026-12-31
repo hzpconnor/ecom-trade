@@ -15,6 +15,8 @@ import com.xinxi.ecom.commons.event.Topics;
 import com.xinxi.ecom.commons.json.EventJson;
 import com.xinxi.ecom.commons.test.AbstractInfraIT;
 import com.xinxi.ecom.commons.test.JwtTestSupport;
+import com.xinxi.ecom.commons.web.ApiException;
+import com.xinxi.ecom.commons.web.DownstreamException;
 import com.xinxi.ecom.payment.client.InternalOrderDto;
 import com.xinxi.ecom.payment.client.InternalOrderItem;
 import com.xinxi.ecom.payment.event.OrderEventListener;
@@ -22,6 +24,9 @@ import com.xinxi.ecom.payment.payment.PaymentRepository;
 import com.xinxi.ecom.payment.payment.PaymentStatus;
 import com.xinxi.ecom.payment.service.PaymentExpiryScheduler;
 import com.xinxi.ecom.payment.support.StubServer;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -37,6 +42,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -78,6 +84,9 @@ class PaymentServiceIT extends AbstractInfraIT {
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
+    private CircuitBreakerRegistry circuitBreakerRegistry;
+
+    @Autowired
     private KafkaTemplate<String, String> kafkaTemplate;
 
     @DynamicPropertySource
@@ -92,6 +101,7 @@ class PaymentServiceIT extends AbstractInfraIT {
 
     @BeforeEach
     void stubOrderService() {
+        circuitBreakerRegistry.getAllCircuitBreakers().forEach(CircuitBreaker::reset);
         ORDER_SERVICE.reset();
         ORDER_SERVICE.onProblem("GET", INTERNAL_ORDER, 404, "ORDER_NOT_FOUND", "no such order");
     }
@@ -272,6 +282,74 @@ class PaymentServiceIT extends AbstractInfraIT {
                         .content("{\"orderId\":\"" + orderId + "\"}"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("PAYMENT_AMOUNT_MISMATCH"));
+    }
+
+    // ---- circuit breaker ----
+
+    @Test
+    void businessAnswersOfOrderServiceDoNotOpenTheCircuit() throws Exception {
+        // Eight unknown orders in a row: five failures are enough to open a circuit with the
+        // configured thresholds, so every answer has to stay the business answer of order-service.
+        for (int i = 0; i < 8; i++) {
+            mockMvc.perform(post("/api/v1/payments").with(JwtTestSupport.customer(CUSTOMER_ID))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"orderId\":\"" + UUID.randomUUID() + "\"}"))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.code").value("ORDER_NOT_FOUND"));
+        }
+        assertThat(ORDER_SERVICE.requestCount("GET", INTERNAL_ORDER)).isEqualTo(8);
+        CircuitBreaker breaker = circuitBreakerRegistry.circuitBreaker("order-service");
+        assertThat(breaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+        assertThat(breaker.getMetrics().getNumberOfFailedCalls()).isZero();
+
+        // A payable order is still verified and paid.
+        UUID orderId = stubOrder(CUSTOMER_ID, "AWAITING_PAYMENT", AMOUNT);
+        createPayment(CUSTOMER_ID, orderId);
+    }
+
+    @Test
+    void transportFailuresStillOpenTheCircuit() throws Exception {
+        ORDER_SERVICE.reset();
+        ORDER_SERVICE.drop("GET", INTERNAL_ORDER);
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(post("/api/v1/payments").with(JwtTestSupport.customer(CUSTOMER_ID))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"orderId\":\"" + UUID.randomUUID() + "\"}"))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.code").value("DOWNSTREAM_UNAVAILABLE"));
+        }
+        assertThat(circuitBreakerRegistry.circuitBreaker("order-service").getState())
+                .isEqualTo(CircuitBreaker.State.OPEN);
+
+        // The open circuit answers without calling order-service.
+        int calls = ORDER_SERVICE.requestCount("GET", INTERNAL_ORDER);
+        mockMvc.perform(post("/api/v1/payments").with(JwtTestSupport.customer(CUSTOMER_ID))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderId\":\"" + UUID.randomUUID() + "\"}"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("DOWNSTREAM_UNAVAILABLE"));
+        assertThat(ORDER_SERVICE.requestCount("GET", INTERNAL_ORDER)).isEqualTo(calls);
+    }
+
+    @Test
+    void theCircuitBreakerConfigurationIgnoresBusinessAnswersAndKeepsTheThresholds() {
+        CircuitBreakerConfig config = circuitBreakerRegistry.circuitBreaker("order-service")
+                .getCircuitBreakerConfig();
+
+        assertThat(config.getIgnoreExceptionPredicate().test(new DownstreamException(HttpStatus.NOT_FOUND,
+                "ORDER_NOT_FOUND", "Not found", "no such order", "order-service"))).isTrue();
+        assertThat(config.getIgnoreExceptionPredicate()
+                .test(ApiException.forbidden("Order belongs to another user"))).isTrue();
+        assertThat(config.getIgnoreExceptionPredicate().test(new DownstreamException(HttpStatus.INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR", "Boom", "boom", "order-service"))).isFalse();
+        assertThat(config.getIgnoreExceptionPredicate().test(new IllegalStateException("boom"))).isFalse();
+
+        assertThat(config.getFailureRateThreshold()).isEqualTo(50.0f);
+        assertThat(config.getSlowCallRateThreshold()).isEqualTo(50.0f);
+        assertThat(config.getSlowCallDurationThreshold()).isEqualTo(Duration.ofSeconds(3));
+        assertThat(config.getSlidingWindowSize()).isEqualTo(10);
+        assertThat(config.getMinimumNumberOfCalls()).isEqualTo(5);
+        assertThat(config.getPermittedNumberOfCallsInHalfOpenState()).isEqualTo(3);
     }
 
     // ---- simulate ----

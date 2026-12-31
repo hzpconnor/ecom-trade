@@ -35,4 +35,20 @@ public final class DownstreamCalls {
         log.warn("Call to {} failed: {}", downstream, cause.toString());
         return ApiException.serviceUnavailable(downstream + " is unavailable");
     }
+
+    /**
+     * A business answer of a downstream service (4xx problem+json, and the {@link ApiException} the
+     * gateway derives from it) describes the state of the request and not the health of the service:
+     * an unknown address or a coupon that cannot be applied must never open a circuit. A 5xx answer,
+     * a timeout and a connection failure still count as a failure.
+     */
+    public static boolean isBusinessFailure(Throwable throwable) {
+        if (throwable instanceof ApiException apiException) {
+            return apiException.status().is4xxClientError();
+        }
+        if (throwable instanceof DownstreamException downstreamException) {
+            return downstreamException.status().is4xxClientError();
+        }
+        return false;
+    }
 }

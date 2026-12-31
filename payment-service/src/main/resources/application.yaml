@@ -33,7 +33,9 @@ ecom:
     order-service:
       url: ${ORDER_SERVICE_URL:http://order-service.ecom-app.svc.cluster.local:8080}
 # The @CircuitBreaker annotation of the downstream gateway uses the resilience4j registry, whose
-# defaults are set here to the same values as the ecom-commons ResilienceAutoConfiguration.
+# defaults are set here to the same values as the ecom-commons ResilienceAutoConfiguration. A business
+# answer (4xx) of order-service does not count as a failure: ResilienceConfig adds that ignore
+# predicate to this configuration.
 resilience4j:
   circuitbreaker:
     configs:

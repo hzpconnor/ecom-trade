@@ -13,9 +13,18 @@ import org.springframework.stereotype.Service;
  * The five synchronous calls of the order creation (ecom-contracts/domain.md), each wrapped in a
  * Resilience4j circuit breaker. Token propagation, problem+json decoding and timeouts come from
  * ecom-commons.
+ *
+ * <p>One breaker per endpoint: the three calls of promotion-service have a breaker of their own, so a
+ * failing coupon reservation never opens the breaker of the calculation that every order needs. A
+ * business answer (4xx) of a downstream service does not count as a failure at all, see
+ * {@code ResilienceConfig}.
  */
 @Service
 public class OrderGateway {
+
+    public static final String CALCULATE_BREAKER = "promotion-service-calculate";
+    public static final String RESERVE_BREAKER = "promotion-service-reserve";
+    public static final String RELEASE_BREAKER = "promotion-service-release";
 
     private final ProductClient productClient;
     private final PricingClient pricingClient;
@@ -59,7 +68,7 @@ public class OrderGateway {
         }
     }
 
-    @CircuitBreaker(name = "promotion-service", fallbackMethod = "calculateFallback")
+    @CircuitBreaker(name = CALCULATE_BREAKER, fallbackMethod = "calculateFallback")
     public CalculationResultDto calculate(List<CalculationItemDto> items, String couponCode) {
         try {
             return promotionClient.calculate(new CalculationRequest(items, couponCode));
@@ -68,7 +77,7 @@ public class OrderGateway {
         }
     }
 
-    @CircuitBreaker(name = "promotion-service", fallbackMethod = "reserveCouponFallback")
+    @CircuitBreaker(name = RESERVE_BREAKER, fallbackMethod = "reserveCouponFallback")
     public UserCouponDto reserveCoupon(String code, UUID orderId) {
         try {
             return promotionClient.reserve(new CouponOrderRequest(code, orderId));
@@ -77,7 +86,7 @@ public class OrderGateway {
         }
     }
 
-    @CircuitBreaker(name = "promotion-service", fallbackMethod = "releaseCouponFallback")
+    @CircuitBreaker(name = RELEASE_BREAKER, fallbackMethod = "releaseCouponFallback")
     public void releaseCoupon(String code, UUID orderId) {
         promotionClient.release(new CouponOrderRequest(code, orderId));
     }
