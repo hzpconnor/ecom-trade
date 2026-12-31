@@ -102,6 +102,29 @@ class PaymentServiceTest {
     }
 
     @Test
+    void createRejectsAnOrderThatAlreadyExpired() {
+        given(gateway.order(ORDER_ID))
+                .willReturn(order(USER_ID, "AWAITING_PAYMENT", Instant.now().minusSeconds(1)));
+
+        assertThatThrownBy(() -> paymentService.create(USER_ID, ORDER_ID))
+                .isInstanceOf(ApiException.class)
+                .extracting(ex -> ((ApiException) ex).code())
+                .isEqualTo("ORDER_NOT_PAYABLE");
+        then(writer).shouldHaveNoInteractions();
+    }
+
+    @Test
+    void createFailsWhenTheOrderHasNoExpiry() {
+        given(gateway.order(ORDER_ID)).willReturn(order(USER_ID, "AWAITING_PAYMENT", null));
+
+        assertThatThrownBy(() -> paymentService.create(USER_ID, ORDER_ID))
+                .isInstanceOf(ApiException.class)
+                .extracting(ex -> ((ApiException) ex).code())
+                .isEqualTo("DOWNSTREAM_UNAVAILABLE");
+        then(writer).shouldHaveNoInteractions();
+    }
+
+    @Test
     void createReplaysThePendingPaymentOfAConcurrentRequest() {
         InternalOrderDto order = order(USER_ID, "AWAITING_PAYMENT");
         given(gateway.order(ORDER_ID)).willReturn(order);
@@ -173,6 +196,8 @@ class PaymentServiceTest {
     void simulateAppliesTheOutcomeOfAPendingPayment() {
         PaymentDto succeeded = dto(PaymentStatus.SUCCEEDED);
         given(writer.expireIfDue(PAYMENT_ID, USER_ID, false)).willReturn(null);
+        given(paymentRepository.findById(PAYMENT_ID)).willReturn(Optional.of(payment(USER_ID, PaymentStatus.PENDING)));
+        given(gateway.order(ORDER_ID)).willReturn(order(USER_ID, "AWAITING_PAYMENT"));
         given(writer.applyOutcome(PAYMENT_ID, USER_ID, false, SimulationOutcome.SUCCESS, null)).willReturn(succeeded);
 
         assertThat(paymentService.simulate(PAYMENT_ID, USER_ID, false, SimulationOutcome.SUCCESS, null))
@@ -189,6 +214,76 @@ class PaymentServiceTest {
                 .extracting(ex -> ((ApiException) ex).code())
                 .isEqualTo("PAYMENT_EXPIRED");
         then(writer).should(never()).applyOutcome(any(), any(), eq(false), any(), any());
+        then(gateway).shouldHaveNoInteractions();
+    }
+
+    @Test
+    void simulateRefusesSuccessWhenTheOrderIsNoLongerPayable() {
+        given(writer.expireIfDue(PAYMENT_ID, USER_ID, false)).willReturn(null);
+        given(paymentRepository.findById(PAYMENT_ID)).willReturn(Optional.of(payment(USER_ID, PaymentStatus.PENDING)));
+        given(gateway.order(ORDER_ID)).willReturn(order(USER_ID, "CANCELLED"));
+
+        assertThatThrownBy(() -> paymentService.simulate(PAYMENT_ID, USER_ID, false, SimulationOutcome.SUCCESS, null))
+                .isInstanceOf(ApiException.class)
+                .extracting(ex -> ((ApiException) ex).code())
+                .isEqualTo("ORDER_NOT_PAYABLE");
+        then(writer).should().failNotPayable(PAYMENT_ID, USER_ID, false, "ORDER_NOT_PAYABLE");
+        then(writer).should(never()).applyOutcome(any(), any(), eq(false), any(), any());
+    }
+
+    @Test
+    void simulateRefusesSuccessWhenTheOrderExpired() {
+        given(writer.expireIfDue(PAYMENT_ID, USER_ID, false)).willReturn(null);
+        given(paymentRepository.findById(PAYMENT_ID)).willReturn(Optional.of(payment(USER_ID, PaymentStatus.PENDING)));
+        given(gateway.order(ORDER_ID))
+                .willReturn(order(USER_ID, "AWAITING_PAYMENT", Instant.now().minusSeconds(1)));
+
+        assertThatThrownBy(() -> paymentService.simulate(PAYMENT_ID, USER_ID, false, SimulationOutcome.SUCCESS, null))
+                .isInstanceOf(ApiException.class)
+                .extracting(ex -> ((ApiException) ex).code())
+                .isEqualTo("ORDER_NOT_PAYABLE");
+        then(writer).should().failNotPayable(PAYMENT_ID, USER_ID, false, "ORDER_NOT_PAYABLE");
+        then(writer).should(never()).applyOutcome(any(), any(), eq(false), any(), any());
+    }
+
+    @Test
+    void simulateKeepsThePaymentPendingWhenTheOrderCannotBeVerified() {
+        given(writer.expireIfDue(PAYMENT_ID, USER_ID, false)).willReturn(null);
+        given(paymentRepository.findById(PAYMENT_ID)).willReturn(Optional.of(payment(USER_ID, PaymentStatus.PENDING)));
+        given(gateway.order(ORDER_ID)).willThrow(ApiException.serviceUnavailable("order-service is unavailable"));
+
+        assertThatThrownBy(() -> paymentService.simulate(PAYMENT_ID, USER_ID, false, SimulationOutcome.SUCCESS, null))
+                .isInstanceOf(ApiException.class)
+                .extracting(ex -> ((ApiException) ex).code())
+                .isEqualTo("DOWNSTREAM_UNAVAILABLE");
+        then(writer).should(never()).failNotPayable(any(), any(), eq(false), any());
+        then(writer).should(never()).applyOutcome(any(), any(), eq(false), any(), any());
+    }
+
+    @Test
+    void simulateDoesNotVerifyTheOrderForTheOtherOutcomes() {
+        PaymentDto failed = dto(PaymentStatus.FAILED);
+        given(writer.expireIfDue(PAYMENT_ID, USER_ID, false)).willReturn(null);
+        given(writer.applyOutcome(PAYMENT_ID, USER_ID, false, SimulationOutcome.FAILURE, "card declined"))
+                .willReturn(failed);
+
+        assertThat(paymentService.simulate(PAYMENT_ID, USER_ID, false, SimulationOutcome.FAILURE, "card declined"))
+                .isEqualTo(failed);
+        then(gateway).shouldHaveNoInteractions();
+    }
+
+    @Test
+    void simulateDoesNotVerifyTheOrderOfAPaymentThatIsNotPending() {
+        given(writer.expireIfDue(PAYMENT_ID, USER_ID, false)).willReturn(null);
+        given(paymentRepository.findById(PAYMENT_ID)).willReturn(Optional.of(payment(USER_ID, PaymentStatus.FAILED)));
+        given(writer.applyOutcome(PAYMENT_ID, USER_ID, false, SimulationOutcome.SUCCESS, null))
+                .willThrow(ApiException.conflict("PAYMENT_NOT_PENDING", "not pending"));
+
+        assertThatThrownBy(() -> paymentService.simulate(PAYMENT_ID, USER_ID, false, SimulationOutcome.SUCCESS, null))
+                .isInstanceOf(ApiException.class)
+                .extracting(ex -> ((ApiException) ex).code())
+                .isEqualTo("PAYMENT_NOT_PENDING");
+        then(gateway).shouldHaveNoInteractions();
     }
 
     // ---- admin lists ----
@@ -226,7 +321,11 @@ class PaymentServiceTest {
     // ---- fixtures ----
 
     private static InternalOrderDto order(UUID userId, String status) {
-        return new InternalOrderDto(ORDER_ID, "ORD20261229ABCDEF", userId, status, AMOUNT, "CNY", null,
+        return order(userId, status, Instant.now().plusSeconds(1800));
+    }
+
+    private static InternalOrderDto order(UUID userId, String status, Instant expiresAt) {
+        return new InternalOrderDto(ORDER_ID, "ORD20261229ABCDEF", userId, status, AMOUNT, "CNY", expiresAt, null,
                 List.of(new InternalOrderItem(UUID.randomUUID(), 2)));
     }
 

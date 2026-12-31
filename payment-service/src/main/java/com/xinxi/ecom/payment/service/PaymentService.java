@@ -14,6 +14,7 @@ import com.xinxi.ecom.payment.payment.RefundRepository;
 import com.xinxi.ecom.payment.payment.SimulationOutcome;
 import jakarta.persistence.criteria.Predicate;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -28,13 +29,15 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Payment use cases. Creating a payment verifies the order through order-service first; the order
- * call runs outside a database transaction.
+ * Payment use cases. Creating a payment verifies the order through order-service first, and so does
+ * a successful simulation; the order call runs outside a database transaction.
  */
 @Service
 public class PaymentService {
 
     public static final String PAYABLE_STATUS = "AWAITING_PAYMENT";
+
+    static final String ORDER_NOT_PAYABLE = "ORDER_NOT_PAYABLE";
 
     private final OrderGateway gateway;
     private final PaymentWriter writer;
@@ -56,9 +59,10 @@ public class PaymentService {
         if (!userId.equals(order.userId())) {
             throw ApiException.forbidden("Order " + orderId + " belongs to another user");
         }
-        if (!PAYABLE_STATUS.equals(order.status())) {
-            throw ApiException.conflict("ORDER_NOT_PAYABLE",
-                    "Order " + orderId + " is " + order.status() + " and cannot be paid");
+        requireExpiresAt(order);
+        String problem = notPayable(order);
+        if (problem != null) {
+            throw ApiException.conflict(ORDER_NOT_PAYABLE, problem);
         }
         try {
             return writer.createOrGetPending(order, userId, ttl);
@@ -102,7 +106,50 @@ public class PaymentService {
             throw ApiException.conflict("PAYMENT_EXPIRED",
                     "Payment " + paymentId + " expired at " + expired.completedAt());
         }
+        if (outcome == SimulationOutcome.SUCCESS) {
+            verifyOrderForSuccess(paymentId, callerId, admin);
+        }
         return writer.applyOutcome(paymentId, callerId, admin, outcome, reason);
+    }
+
+    /**
+     * A payment may only succeed while the order is AWAITING_PAYMENT and before its expiresAt. The
+     * order call runs outside a transaction, so the cancel of an order can still cross the success;
+     * order-service refunds the payment in that case.
+     */
+    private void verifyOrderForSuccess(UUID paymentId, UUID callerId, boolean admin) {
+        PaymentDto payment = get(paymentId, callerId, admin);
+        if (payment.status() != PaymentStatus.PENDING) {
+            // applyOutcome reports PAYMENT_NOT_PENDING, order-service is not called for nothing
+            return;
+        }
+        InternalOrderDto order = gateway.order(payment.orderId());
+        requireExpiresAt(order);
+        String problem = notPayable(order);
+        if (problem != null) {
+            writer.failNotPayable(paymentId, callerId, admin, ORDER_NOT_PAYABLE);
+            throw ApiException.conflict(ORDER_NOT_PAYABLE, problem);
+        }
+    }
+
+    /**
+     * @return why the order cannot be paid, or null when it can; the order must carry its expiresAt
+     */
+    private static String notPayable(InternalOrderDto order) {
+        if (!PAYABLE_STATUS.equals(order.status())) {
+            return "Order " + order.orderId() + " is " + order.status() + " and cannot be paid";
+        }
+        if (!order.expiresAt().isAfter(Instant.now())) {
+            return "Order " + order.orderId() + " expired at " + order.expiresAt() + " and cannot be paid";
+        }
+        return null;
+    }
+
+    private static void requireExpiresAt(InternalOrderDto order) {
+        if (order.expiresAt() == null) {
+            throw ApiException.serviceUnavailable(
+                    "order-service returned order " + order.orderId() + " without expiresAt");
+        }
     }
 
     @Transactional(readOnly = true)

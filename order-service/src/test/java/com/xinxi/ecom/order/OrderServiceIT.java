@@ -588,6 +588,39 @@ class OrderServiceIT extends AbstractInfraIT {
     }
 
     @Test
+    void aLatePaymentOfACancelledOrderIsRefunded() throws Exception {
+        UUID orderId = newOrder().orderId();
+        publish(Topics.INVENTORY, orderId, EventTypes.INVENTORY_RESERVED,
+                new Events.InventoryReserved(orderId, CUSTOMER_ID, List.of(), Instant.now()));
+        awaitStatus(orderId, OrderStatus.AWAITING_PAYMENT);
+        mockMvc.perform(post("/api/v1/orders/{orderId}/cancel", orderId).with(JwtTestSupport.customer(CUSTOMER_ID)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"));
+        awaitEvent(orderId, EventTypes.ORDER_CANCELLED, Events.OrderCancelled.class);
+
+        // the payment succeeded although the order was cancelled in the meantime
+        UUID paymentId = UUID.randomUUID();
+        publish(Topics.PAYMENT, orderId, EventTypes.PAYMENT_SUCCEEDED,
+                new Events.PaymentSucceeded(paymentId, orderId, CUSTOMER_ID, UNIT_PRICE * 2, "CNY", Instant.now()));
+
+        Events.OrderRefundRequested requested = awaitEvent(orderId, EventTypes.ORDER_REFUND_REQUESTED,
+                Events.OrderRefundRequested.class);
+        assertThat(requested.paymentId()).isEqualTo(paymentId);
+        assertThat(requested.amountCents()).isEqualTo(UNIT_PRICE * 2);
+        assertThat(requested.reason()).isEqualTo("PAYMENT_AFTER_CANCEL");
+        awaitStatus(orderId, OrderStatus.REFUNDING);
+
+        UUID refundId = UUID.randomUUID();
+        publish(Topics.PAYMENT, orderId, EventTypes.PAYMENT_REFUNDED,
+                new Events.PaymentRefunded(refundId, paymentId, orderId, CUSTOMER_ID, UNIT_PRICE * 2, "CNY",
+                        "PAYMENT_AFTER_CANCEL", Instant.now()));
+        awaitEvent(orderId, EventTypes.ORDER_REFUNDED, Events.OrderRefunded.class);
+        Order order = orderRepository.findById(orderId).orElseThrow();
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.REFUNDED);
+        assertThat(order.getRefundedAt()).isNotNull();
+    }
+
+    @Test
     void refundIsRejectedForAnUnpaidOrder() throws Exception {
         UUID orderId = newOrder().orderId();
         mockMvc.perform(post("/api/v1/admin/orders/{orderId}/refund", orderId)
@@ -833,6 +866,7 @@ class OrderServiceIT extends AbstractInfraIT {
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andExpect(jsonPath("$.payableCents").value(UNIT_PRICE * 2))
                 .andExpect(jsonPath("$.currency").value("CNY"))
+                .andExpect(jsonPath("$.expiresAt").isNotEmpty())
                 .andExpect(jsonPath("$.paymentId").doesNotExist())
                 .andExpect(jsonPath("$.items.length()").value(1))
                 .andExpect(jsonPath("$.items[0].skuId").value(SKU_ID.toString()))

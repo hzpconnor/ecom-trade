@@ -31,6 +31,8 @@ public class OrderLifecycleService {
 
     private static final Logger log = LoggerFactory.getLogger(OrderLifecycleService.class);
 
+    private static final String LATE_PAYMENT = "PAYMENT_AFTER_CANCEL";
+
     private final OrderRepository orderRepository;
     private final OrderItemRepository orderItemRepository;
     private final OrderStatusHistoryRepository historyRepository;
@@ -75,7 +77,15 @@ public class OrderLifecycleService {
     @Transactional
     public void onPaymentSucceeded(UUID orderId, UUID paymentId, long paidAmountCents, Instant paidAt) {
         Order order = load(orderId);
-        if (order == null || !expect(order, OrderStatus.AWAITING_PAYMENT, EventTypes.PAYMENT_SUCCEEDED)) {
+        if (order == null) {
+            return;
+        }
+        Instant at = paidAt == null ? Instant.now() : paidAt;
+        if (order.getStatus() == OrderStatus.CANCELLED) {
+            refundLatePayment(order, paymentId, paidAmountCents, at);
+            return;
+        }
+        if (!expect(order, OrderStatus.AWAITING_PAYMENT, EventTypes.PAYMENT_SUCCEEDED)) {
             return;
         }
         if (order.getPayableCents() != paidAmountCents) {
@@ -83,7 +93,6 @@ public class OrderLifecycleService {
                     orderId, paidAmountCents, order.getPayableCents());
             return;
         }
-        Instant at = paidAt == null ? Instant.now() : paidAt;
         transition(order, OrderStatus.PAID, EventTypes.PAYMENT_SUCCEEDED, at);
         order.setPaymentId(paymentId);
         order.setPaidAt(at);
@@ -91,6 +100,22 @@ public class OrderLifecycleService {
                 new Events.OrderPaid(order.getId(), order.getOrderNo(), order.getUserId(), paymentId, paidAmountCents,
                         order.getCurrency(), order.getCouponCode(), eventItems(order), OrderMapper.address(order),
                         at));
+    }
+
+    /**
+     * A payment that succeeded after the order was cancelled, by the customer or by the expiry timer:
+     * the money was taken, so the order requests the refund of that payment instead of ignoring the
+     * event. payment-service refuses such a success before it happens (it verifies the order again),
+     * which leaves the case where the cancel and the success crossed.
+     */
+    private void refundLatePayment(Order order, UUID paymentId, long paidAmountCents, Instant at) {
+        log.warn("payment.succeeded for cancelled order {} (payment {}): the order is refunded", order.getId(),
+                paymentId);
+        transition(order, OrderStatus.REFUNDING, LATE_PAYMENT, at);
+        order.setPaymentId(paymentId);
+        outboxService.enqueue(Topics.ORDER, EventTypes.ORDER_REFUND_REQUESTED, order.getId(),
+                new Events.OrderRefundRequested(order.getId(), order.getOrderNo(), order.getUserId(), paymentId,
+                        paidAmountCents, order.getCurrency(), LATE_PAYMENT, at));
     }
 
     @Transactional

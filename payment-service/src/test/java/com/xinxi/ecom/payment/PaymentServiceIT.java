@@ -275,13 +275,45 @@ class PaymentServiceIT extends AbstractInfraIT {
         UUID orderId = stubOrder(CUSTOMER_ID, "AWAITING_PAYMENT", AMOUNT);
         createPayment(CUSTOMER_ID, orderId);
         ORDER_SERVICE.set("GET", orderPath(orderId), 200,
-                orderJson(orderId, CUSTOMER_ID, "AWAITING_PAYMENT", AMOUNT - 100));
+                orderJson(orderId, CUSTOMER_ID, "AWAITING_PAYMENT", AMOUNT - 100,
+                        Instant.now().plus(Duration.ofMinutes(30))));
 
         mockMvc.perform(post("/api/v1/payments").with(JwtTestSupport.customer(CUSTOMER_ID))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"orderId\":\"" + orderId + "\"}"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("PAYMENT_AMOUNT_MISMATCH"));
+    }
+
+    @Test
+    void createRejectsAnOrderThatAlreadyExpired() throws Exception {
+        UUID orderId = stubOrder(CUSTOMER_ID, "AWAITING_PAYMENT", AMOUNT, Instant.now().minusSeconds(1));
+
+        mockMvc.perform(post("/api/v1/payments").with(JwtTestSupport.customer(CUSTOMER_ID))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderId\":\"" + orderId + "\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("ORDER_NOT_PAYABLE"));
+        assertThat(jdbcTemplate.queryForObject("select count(*) from payments where order_id = ?", Integer.class,
+                orderId)).isZero();
+    }
+
+    @Test
+    void createClampsThePaymentToTheOrderExpiry() throws Exception {
+        Instant orderExpiry = Instant.now().plusSeconds(120);
+        UUID orderId = stubOrder(CUSTOMER_ID, "AWAITING_PAYMENT", AMOUNT, orderExpiry);
+
+        String body = mockMvc.perform(post("/api/v1/payments").with(JwtTestSupport.customer(CUSTOMER_ID))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderId\":\"" + orderId + "\"}"))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        JsonNode created = EventJson.mapper().readTree(body);
+        UUID paymentId = UUID.fromString(created.path("paymentId").asString());
+        assertThat(Instant.parse(created.path("expiresAt").asString()))
+                .isBetween(orderExpiry.minusSeconds(1), orderExpiry.plusSeconds(1));
+        assertThat(awaitEvent(paymentId, EventTypes.PAYMENT_CREATED, Events.PaymentCreated.class).expiresAt())
+                .isBetween(orderExpiry.minusSeconds(1), orderExpiry.plusSeconds(1));
     }
 
     // ---- circuit breaker ----
@@ -446,6 +478,40 @@ class PaymentServiceIT extends AbstractInfraIT {
         simulate(CUSTOMER_ID, false, paymentId, "SUCCESS", null)
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("PAYMENT_NOT_PENDING"));
+    }
+
+    @Test
+    void simulateSuccessIsRefusedWhenTheOrderIsNoLongerPayable() throws Exception {
+        UUID orderId = stubOrder(CUSTOMER_ID, "AWAITING_PAYMENT", AMOUNT);
+        UUID paymentId = createPayment(CUSTOMER_ID, orderId);
+        ORDER_SERVICE.set("GET", orderPath(orderId), 200,
+                orderJson(orderId, CUSTOMER_ID, "CANCELLED", AMOUNT, Instant.now().plus(Duration.ofMinutes(30))));
+
+        simulate(CUSTOMER_ID, false, paymentId, "SUCCESS", null)
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("ORDER_NOT_PAYABLE"));
+
+        assertThat(paymentRepository.findById(paymentId).orElseThrow().getStatus()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(awaitEvent(paymentId, EventTypes.PAYMENT_FAILED, Events.PaymentFailed.class).reason())
+                .isEqualTo("ORDER_NOT_PAYABLE");
+        assertThat(jdbcTemplate.queryForObject("select count(*) from outbox_events where aggregate_id = ? and "
+                + "event_type = 'payment.succeeded'", Integer.class, paymentId)).isZero();
+    }
+
+    @Test
+    void simulateSuccessIsRefusedWhenTheOrderExpired() throws Exception {
+        UUID orderId = stubOrder(CUSTOMER_ID, "AWAITING_PAYMENT", AMOUNT);
+        UUID paymentId = createPayment(CUSTOMER_ID, orderId);
+        ORDER_SERVICE.set("GET", orderPath(orderId), 200,
+                orderJson(orderId, CUSTOMER_ID, "AWAITING_PAYMENT", AMOUNT, Instant.now().minusSeconds(1)));
+
+        simulate(CUSTOMER_ID, false, paymentId, "SUCCESS", null)
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("ORDER_NOT_PAYABLE"));
+
+        assertThat(paymentRepository.findById(paymentId).orElseThrow().getStatus()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(jdbcTemplate.queryForObject("select count(*) from outbox_events where aggregate_id = ? and "
+                + "event_type = 'payment.succeeded'", Integer.class, paymentId)).isZero();
     }
 
     // ---- reads ----
@@ -644,8 +710,12 @@ class PaymentServiceIT extends AbstractInfraIT {
      * Registers an order in the order-service stub and returns its id.
      */
     private UUID stubOrder(UUID userId, String status, long payableCents) {
+        return stubOrder(userId, status, payableCents, Instant.now().plus(Duration.ofMinutes(30)));
+    }
+
+    private UUID stubOrder(UUID userId, String status, long payableCents, Instant expiresAt) {
         UUID orderId = UUID.randomUUID();
-        ORDER_SERVICE.set("GET", orderPath(orderId), 200, orderJson(orderId, userId, status, payableCents));
+        ORDER_SERVICE.set("GET", orderPath(orderId), 200, orderJson(orderId, userId, status, payableCents, expiresAt));
         return orderId;
     }
 
@@ -701,9 +771,9 @@ class PaymentServiceIT extends AbstractInfraIT {
         return "/internal/v1/orders/" + orderId;
     }
 
-    private static String orderJson(UUID orderId, UUID userId, String status, long payableCents) {
+    private static String orderJson(UUID orderId, UUID userId, String status, long payableCents, Instant expiresAt) {
         return EventJson.toJson(new InternalOrderDto(orderId, "ORD20261229ABCDEF", userId, status, payableCents,
-                "CNY", null, List.of(new InternalOrderItem(UUID.randomUUID(), 2))));
+                "CNY", expiresAt, null, List.of(new InternalOrderItem(UUID.randomUUID(), 2))));
     }
 
     @TestConfiguration

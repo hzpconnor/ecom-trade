@@ -157,6 +157,24 @@ class OrderLifecycleServiceTest {
     }
 
     @Test
+    void paymentSucceededForACancelledOrderRequestsTheRefund() {
+        Order order = order(OrderStatus.CANCELLED);
+        order.setCancelReason("USER_CANCELLED");
+        given(orderRepository.findByIdForUpdate(ORDER_ID)).willReturn(Optional.of(order));
+
+        lifecycle.onPaymentSucceeded(ORDER_ID, PAYMENT_ID, PAYABLE_CENTS, Instant.parse("2026-12-29T12:30:00Z"));
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.REFUNDING);
+        assertThat(order.getPaymentId()).isEqualTo(PAYMENT_ID);
+        assertThat(order.getPaidAt()).isNull();
+        assertThat(historyReason()).isEqualTo("PAYMENT_AFTER_CANCEL");
+        Events.OrderRefundRequested payload = payload(Events.OrderRefundRequested.class);
+        assertThat(payload.paymentId()).isEqualTo(PAYMENT_ID);
+        assertThat(payload.amountCents()).isEqualTo(PAYABLE_CENTS);
+        assertThat(payload.reason()).isEqualTo("PAYMENT_AFTER_CANCEL");
+    }
+
+    @Test
     void paymentRefundedMovesRefundingToRefunded() {
         Order order = order(OrderStatus.REFUNDING);
         order.setPaymentId(PAYMENT_ID);

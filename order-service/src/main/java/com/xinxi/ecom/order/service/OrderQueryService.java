@@ -138,7 +138,7 @@ public class OrderQueryService {
                 .map(item -> new InternalOrderItemDto(item.getSkuId(), item.getQuantity()))
                 .toList();
         return new InternalOrderDto(order.getId(), order.getOrderNo(), order.getUserId(), order.getStatus(),
-                order.getPayableCents(), order.getCurrency(), order.getPaymentId(), items);
+                order.getPayableCents(), order.getCurrency(), order.getExpiresAt(), order.getPaymentId(), items);
     }
 
     public static ApiException notFound(UUID orderId) {

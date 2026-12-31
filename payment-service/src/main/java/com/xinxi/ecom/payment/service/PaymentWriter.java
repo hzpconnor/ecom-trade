@@ -66,8 +66,10 @@ public class PaymentWriter {
             paymentRepository.flush();
         }
         int attemptNo = paymentRepository.findMaxAttemptNo(order.orderId()) + 1;
+        // A payment never outlives the payment window of its order.
+        Instant expiresAt = order.expiresAt().isBefore(now.plus(ttl)) ? order.expiresAt() : now.plus(ttl);
         Payment payment = new Payment(UUID.randomUUID(), order.orderId(), userId, order.payableCents(),
-                order.currency(), PaymentMethod.SIMULATED, PaymentStatus.PENDING, attemptNo, now.plus(ttl), null, now,
+                order.currency(), PaymentMethod.SIMULATED, PaymentStatus.PENDING, attemptNo, expiresAt, null, now,
                 now);
         paymentRepository.save(payment);
         outboxService.enqueue(Topics.PAYMENT, EventTypes.PAYMENT_CREATED, payment.getId(),
@@ -127,16 +129,26 @@ public class PaymentWriter {
                                 payment.getAmountCents(), payment.getCurrency(), now));
             }
             case FAILURE -> {
-                payment.setStatus(PaymentStatus.FAILED);
-                payment.setCompletedAt(now);
                 String failureReason = (reason == null || reason.isBlank()) ? DEFAULT_FAILURE_REASON : reason;
-                outboxService.enqueue(Topics.PAYMENT, EventTypes.PAYMENT_FAILED, payment.getId(),
-                        new Events.PaymentFailed(payment.getId(), payment.getOrderId(), payment.getUserId(),
-                                failureReason));
+                fail(payment, failureReason, now);
             }
             case EXPIRE -> expire(payment, now);
             default -> throw new IllegalStateException("Unsupported outcome " + outcome);
         }
+        return PaymentDto.from(payment);
+    }
+
+    /**
+     * Ends a pending attempt whose order can no longer be paid, so that it can never succeed later.
+     */
+    @Transactional
+    public PaymentDto failNotPayable(UUID paymentId, UUID callerId, boolean admin, String reason) {
+        Payment payment = load(paymentId, callerId, admin);
+        if (payment.getStatus() != PaymentStatus.PENDING) {
+            throw ApiException.conflict("PAYMENT_NOT_PENDING",
+                    "Payment " + paymentId + " is " + payment.getStatus() + " and can no longer be simulated");
+        }
+        fail(payment, reason, Instant.now());
         return PaymentDto.from(payment);
     }
 
@@ -184,6 +196,14 @@ public class PaymentWriter {
         payment.setUpdatedAt(now);
         outboxService.enqueue(Topics.PAYMENT, EventTypes.PAYMENT_EXPIRED, payment.getId(),
                 new Events.PaymentExpired(payment.getId(), payment.getOrderId(), payment.getUserId(), now));
+    }
+
+    private void fail(Payment payment, String reason, Instant now) {
+        payment.setStatus(PaymentStatus.FAILED);
+        payment.setCompletedAt(now);
+        payment.setUpdatedAt(now);
+        outboxService.enqueue(Topics.PAYMENT, EventTypes.PAYMENT_FAILED, payment.getId(),
+                new Events.PaymentFailed(payment.getId(), payment.getOrderId(), payment.getUserId(), reason));
     }
 
     private static void requireSameAmount(Payment payment, InternalOrderDto order) {

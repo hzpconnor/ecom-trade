@@ -91,6 +91,22 @@ class PaymentWriterTest {
     }
 
     @Test
+    void createOrGetPendingClampsTheExpiryToTheOrder() {
+        Instant orderExpiry = Instant.now().plusSeconds(120);
+        given(paymentRepository.findByOrderIdAndStatus(ORDER_ID, PaymentStatus.PENDING)).willReturn(Optional.empty());
+        given(paymentRepository.findMaxAttemptNo(ORDER_ID)).willReturn(0);
+
+        PaymentDto created = writer.createOrGetPending(order(AMOUNT, orderExpiry), USER_ID, TTL);
+
+        assertThat(created.expiresAt()).isEqualTo(orderExpiry);
+        ArgumentCaptor<Payment> saved = ArgumentCaptor.forClass(Payment.class);
+        then(paymentRepository).should().save(saved.capture());
+        assertThat(saved.getValue().getExpiresAt()).isEqualTo(orderExpiry);
+        assertThat(payload(Events.PaymentCreated.class, saved.getValue().getId()).expiresAt())
+                .isEqualTo(orderExpiry);
+    }
+
+    @Test
     void createOrGetPendingReturnsTheExistingPendingPayment() {
         Payment pending = payment(PaymentStatus.PENDING, Instant.now().plusSeconds(600));
         given(paymentRepository.findByOrderIdAndStatus(ORDER_ID, PaymentStatus.PENDING))
@@ -229,6 +245,44 @@ class PaymentWriterTest {
                 .isEqualTo("PAYMENT_NOT_FOUND");
     }
 
+    // ---- order that is no longer payable ----
+
+    @Test
+    void failNotPayableMarksThePaymentFailed() {
+        Payment payment = payment(PaymentStatus.PENDING, Instant.now().plusSeconds(600));
+        given(paymentRepository.findByIdForUpdate(PAYMENT_ID)).willReturn(Optional.of(payment));
+
+        PaymentDto failed = writer.failNotPayable(PAYMENT_ID, USER_ID, false, "ORDER_NOT_PAYABLE");
+
+        assertThat(failed.status()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(failed.completedAt()).isNotNull();
+        assertThat(payload(Events.PaymentFailed.class, PAYMENT_ID).reason()).isEqualTo("ORDER_NOT_PAYABLE");
+        then(paymentRepository).should(never()).save(any());
+    }
+
+    @Test
+    void failNotPayableRejectsAPaymentThatIsNotPending() {
+        given(paymentRepository.findByIdForUpdate(PAYMENT_ID))
+                .willReturn(Optional.of(payment(PaymentStatus.SUCCEEDED, Instant.now().plusSeconds(600))));
+
+        assertThatThrownBy(() -> writer.failNotPayable(PAYMENT_ID, USER_ID, false, "ORDER_NOT_PAYABLE"))
+                .isInstanceOf(ApiException.class)
+                .extracting(ex -> ((ApiException) ex).code())
+                .isEqualTo("PAYMENT_NOT_PENDING");
+        then(outboxService).shouldHaveNoInteractions();
+    }
+
+    @Test
+    void failNotPayableHidesAForeignPayment() {
+        given(paymentRepository.findByIdForUpdate(PAYMENT_ID))
+                .willReturn(Optional.of(payment(PaymentStatus.PENDING, Instant.now().plusSeconds(600))));
+
+        assertThatThrownBy(() -> writer.failNotPayable(PAYMENT_ID, OTHER_USER_ID, false, "ORDER_NOT_PAYABLE"))
+                .isInstanceOf(ApiException.class)
+                .extracting(ex -> ((ApiException) ex).code())
+                .isEqualTo("PAYMENT_NOT_FOUND");
+    }
+
     // ---- expiry ----
 
     @Test
@@ -330,8 +384,12 @@ class PaymentWriterTest {
     // ---- fixtures ----
 
     private static InternalOrderDto order(long payableCents) {
+        return order(payableCents, Instant.now().plusSeconds(1800));
+    }
+
+    private static InternalOrderDto order(long payableCents, Instant expiresAt) {
         return new InternalOrderDto(ORDER_ID, "ORD20261229ABCDEF", USER_ID, "AWAITING_PAYMENT", payableCents, "CNY",
-                null, List.of(new InternalOrderItem(UUID.randomUUID(), 2)));
+                expiresAt, null, List.of(new InternalOrderItem(UUID.randomUUID(), 2)));
     }
 
     private static Payment payment(PaymentStatus status, Instant expiresAt) {
